@@ -1,4 +1,9 @@
 #include "rc522.h"
+#include <cstring>
+#include <memory>
+#include <type_traits>
+#include <utility>
+#include "esphome/components/nfc/nfc_tag.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
@@ -17,8 +22,22 @@ static constexpr size_t RC522_MAX_UID_SIZE = 10;
 
 static const uint8_t RESET_COUNT = 5;
 
+using NfcUidType = std::remove_reference_t<decltype(std::declval<nfc::NfcTag>().get_uid())>;
+
+static NfcUidType to_nfc_uid_(const std::vector<uint8_t> &uid) {
+  NfcUidType nfc_uid;
+  for (auto byte : uid) {
+    nfc_uid.push_back(byte);
+  }
+  return nfc_uid;
+}
+
 void RC522::setup() {
   state_ = STATE_SETUP;
+  this->mifare_block_.reserve(nfc::MIFARE_CLASSIC_BLOCK_SIZE);
+  this->mifare_buffer_.reserve(4096);
+  this->mifare_ultralight_pages_.reserve(256);
+  this->mifare_ultralight_response_.reserve(256);
   // Pull device out of power down / reset state.
 
   // First set the resetPowerDownPin as digital input, to check the MFRC522 power down mode.
@@ -221,7 +240,6 @@ void RC522::loop() {
       std::vector<uint8_t> rfid_uid(std::begin(uid_buffer_), std::begin(uid_buffer_) + uid_idx_);
       uid_idx_ = 0;
       // ESP_LOGD(TAG, "Processing '%s'", format_hex_pretty(rfid_uid, '-', false).c_str());  // NOLINT
-      pcd_antenna_off_();
       state_ = STATE_INIT;  // scan again on next update
       bool report = true;
 
@@ -232,18 +250,37 @@ void RC522::loop() {
       }
 
       if (this->current_uid_ == rfid_uid) {
+        this->pcd_antenna_off_();
         return;
       }
 
       this->current_uid_ = rfid_uid;
 
-      for (auto *trigger : this->triggers_ontag_)
-        trigger->process(rfid_uid);
+      std::unique_ptr<nfc::NfcTag> ndef_tag;
+      if (!this->triggers_ontag_.empty() || report) {
+        ndef_tag = this->read_tag_(rfid_uid);
+        if (ndef_tag == nullptr) {
+          auto nfc_uid = to_nfc_uid_(rfid_uid);
+          ndef_tag = make_unique<nfc::NfcTag>(nfc_uid);
+        }
+        for (auto *trigger : this->triggers_ontag_) {
+          trigger->process(ndef_tag);
+        }
+      }
 
       if (report) {
         char uid_buf[format_hex_pretty_size(RC522_MAX_UID_SIZE)];
         ESP_LOGD(TAG, "Found new tag '%s'", format_hex_pretty_to(uid_buf, rfid_uid.data(), rfid_uid.size(), '-'));
+        if (ndef_tag != nullptr && ndef_tag->has_ndef_message()) {
+          const auto &message = ndef_tag->get_ndef_message();
+          const auto &records = message->get_records();
+          ESP_LOGD(TAG, "  NDEF formatted records:");
+          for (const auto &record : records) {
+            ESP_LOGD(TAG, "    %s - %s", record->get_type().c_str(), record->get_payload().c_str());
+          }
+        }
       }
+      this->pcd_antenna_off_();
       break;
     }
     case STATE_DONE: {
@@ -253,8 +290,11 @@ void RC522::loop() {
         ESP_LOGV(TAG, "Tag '%s' removed",
                  format_hex_pretty_to(uid_buf, this->current_uid_.data(), this->current_uid_.size(), '-'));
 #endif
-        for (auto *trigger : this->triggers_ontagremoved_)
-          trigger->process(this->current_uid_);
+        auto nfc_uid = to_nfc_uid_(this->current_uid_);
+        auto tag = make_unique<nfc::NfcTag>(nfc_uid);
+        for (auto *trigger : this->triggers_ontagremoved_) {
+          trigger->process(tag);
+        }
       }
       this->current_uid_ = {};
       state_ = STATE_INIT;
@@ -476,6 +516,292 @@ RC522::StatusCode RC522::await_crc_() {
   return STATUS_TIMEOUT;
 }
 
+RC522::StatusCode RC522::pcd_transceive_data_blocking_(uint8_t send_len, uint8_t rx_align) {
+  this->rx_align_ = rx_align;
+  this->pcd_transceive_data_(send_len);
+
+  StatusCode status = STATUS_ERROR;
+  while (true) {
+    status = this->await_transceive_();
+    if (status != STATUS_WAITING)
+      break;
+    yield();
+  }
+  this->awaiting_comm_ = false;
+  return status;
+}
+
+bool RC522::pcd_calculate_crc_blocking_(uint8_t *data, uint8_t length) {
+  this->pcd_calculate_crc_(data, length);
+  StatusCode status = STATUS_ERROR;
+  while (true) {
+    status = this->await_crc_();
+    if (status != STATUS_WAITING)
+      break;
+    yield();
+  }
+  this->awaiting_comm_ = false;
+  return status == STATUS_OK;
+}
+
+RC522::StatusCode RC522::pcd_authenticate_(uint8_t command, uint8_t block_addr, const uint8_t *key,
+                                           const std::vector<uint8_t> &uid) {
+  if (uid.size() < 4) {
+    return STATUS_INVALID;
+  }
+
+  uint8_t data[12];
+  data[0] = command;
+  data[1] = block_addr;
+  std::memcpy(data + 2, key, 6);
+  std::memcpy(data + 8, uid.data() + uid.size() - 4, 4);
+
+  this->pcd_write_register(COMMAND_REG, PCD_IDLE);  // Stop any active command.
+  this->pcd_write_register(COM_IRQ_REG, 0x7F);      // Clear all seven interrupt request bits
+  this->pcd_write_register(FIFO_LEVEL_REG, 0x80);   // FlushBuffer = 1, FIFO initialization
+  this->pcd_write_register(FIFO_DATA_REG, sizeof(data), data);
+  this->pcd_write_register(COMMAND_REG, PCD_MF_AUTHENT);
+
+  uint32_t start = millis();
+  while (true) {
+    uint8_t n = this->pcd_read_register(COM_IRQ_REG);
+    if (n & 0x10)  // IdleIRq
+      break;
+    if (n & 0x01)  // Timer interrupt
+      return STATUS_TIMEOUT;
+    if (millis() - start > 25)
+      return STATUS_TIMEOUT;
+    yield();
+  }
+
+  uint8_t error_reg_value = this->pcd_read_register(ERROR_REG);
+  if (error_reg_value & 0x13) {
+    return STATUS_ERROR;
+  }
+
+  if ((this->pcd_read_register(STATUS2_REG) & 0x08) == 0) {
+    return STATUS_ERROR;
+  }
+
+  return STATUS_OK;
+}
+
+void RC522::pcd_stop_crypto1_() { this->pcd_clear_register_bit_mask_(STATUS2_REG, 0x08); }
+
+std::unique_ptr<nfc::NfcTag> RC522::read_tag_(const std::vector<uint8_t> &uid) {
+  uint8_t type = nfc::guess_tag_type(uid.size());
+
+  if (type == nfc::TAG_TYPE_MIFARE_CLASSIC) {
+    ESP_LOGD(TAG, "Mifare classic");
+    return this->read_mifare_classic_tag_(uid);
+  } else if (type == nfc::TAG_TYPE_2) {
+    ESP_LOGD(TAG, "Mifare ultralight");
+    return this->read_mifare_ultralight_tag_(uid);
+  } else if (type == nfc::TAG_TYPE_UNKNOWN) {
+    ESP_LOGV(TAG, "Cannot determine tag type");
+    auto nfc_uid = to_nfc_uid_(uid);
+    return make_unique<nfc::NfcTag>(nfc_uid);
+  } else {
+    auto nfc_uid = to_nfc_uid_(uid);
+    return make_unique<nfc::NfcTag>(nfc_uid);
+  }
+}
+
+std::unique_ptr<nfc::NfcTag> RC522::read_mifare_classic_tag_(const std::vector<uint8_t> &uid) {
+  auto nfc_uid = to_nfc_uid_(uid);
+  uint8_t current_block = 4;
+  uint8_t message_start_index = 0;
+  uint32_t message_length = 0;
+
+  if (this->auth_mifare_classic_block_(uid, current_block, nfc::MIFARE_CMD_AUTH_A, nfc::NDEF_KEY)) {
+    this->mifare_block_.clear();
+    if (this->read_mifare_classic_block_(current_block, this->mifare_block_)) {
+      if (!nfc::decode_mifare_classic_tlv(this->mifare_block_, message_length, message_start_index)) {
+        this->pcd_stop_crypto1_();
+        return make_unique<nfc::NfcTag>(nfc_uid, nfc::ERROR);
+      }
+    } else {
+      ESP_LOGE(TAG, "Failed to read block %d", current_block);
+      this->pcd_stop_crypto1_();
+      return make_unique<nfc::NfcTag>(nfc_uid, nfc::MIFARE_CLASSIC);
+    }
+  } else {
+    ESP_LOGV(TAG, "Tag is not NDEF formatted");
+    this->pcd_stop_crypto1_();
+    return make_unique<nfc::NfcTag>(nfc_uid, nfc::MIFARE_CLASSIC);
+  }
+
+  uint32_t index = 0;
+  uint32_t buffer_size = nfc::get_mifare_classic_buffer_size(message_length);
+  this->mifare_buffer_.clear();
+
+  while (index < buffer_size) {
+    if (nfc::mifare_classic_is_first_block(current_block)) {
+      if (!this->auth_mifare_classic_block_(uid, current_block, nfc::MIFARE_CMD_AUTH_A, nfc::NDEF_KEY)) {
+        ESP_LOGE(TAG, "Error, Block authentication failed for %d", current_block);
+      }
+    }
+    this->mifare_block_.clear();
+    if (this->read_mifare_classic_block_(current_block, this->mifare_block_)) {
+      this->mifare_buffer_.insert(this->mifare_buffer_.end(), this->mifare_block_.begin(),
+                                  this->mifare_block_.end());
+    } else {
+      ESP_LOGE(TAG, "Error reading block %d", current_block);
+    }
+
+    index += nfc::MIFARE_CLASSIC_BLOCK_SIZE;
+    current_block++;
+
+    if (nfc::mifare_classic_is_trailer_block(current_block)) {
+      current_block++;
+    }
+  }
+
+  this->pcd_stop_crypto1_();
+
+  if (this->mifare_buffer_.begin() + message_start_index < this->mifare_buffer_.end()) {
+    this->mifare_buffer_.erase(this->mifare_buffer_.begin(), this->mifare_buffer_.begin() + message_start_index);
+  } else {
+    return make_unique<nfc::NfcTag>(nfc_uid, nfc::MIFARE_CLASSIC);
+  }
+
+  return make_unique<nfc::NfcTag>(nfc_uid, nfc::MIFARE_CLASSIC, this->mifare_buffer_);
+}
+
+bool RC522::read_mifare_classic_block_(uint8_t block_num, std::vector<uint8_t> &data) {
+  return this->mifare_read_(block_num, data);
+}
+
+bool RC522::auth_mifare_classic_block_(const std::vector<uint8_t> &uid, uint8_t block_num, uint8_t key_num,
+                                       const uint8_t *key) {
+  auto status = this->pcd_authenticate_(key_num, block_num, key, uid);
+  if (status != STATUS_OK) {
+    ESP_LOGE(TAG, "Authentication failed - Block 0x%02x", block_num);
+    return false;
+  }
+  return true;
+}
+
+std::unique_ptr<nfc::NfcTag> RC522::read_mifare_ultralight_tag_(const std::vector<uint8_t> &uid) {
+  auto nfc_uid = to_nfc_uid_(uid);
+  this->mifare_ultralight_pages_.clear();
+  if (!this->read_mifare_ultralight_bytes_(
+          3, nfc::MIFARE_ULTRALIGHT_PAGE_SIZE * nfc::MIFARE_ULTRALIGHT_READ_SIZE, this->mifare_ultralight_pages_)) {
+    return make_unique<nfc::NfcTag>(nfc_uid, nfc::NFC_FORUM_TYPE_2);
+  }
+
+  if (!this->is_mifare_ultralight_formatted_(this->mifare_ultralight_pages_)) {
+    ESP_LOGW(TAG, "Not NDEF formatted");
+    return make_unique<nfc::NfcTag>(nfc_uid, nfc::NFC_FORUM_TYPE_2);
+  }
+
+  uint8_t message_length;
+  uint8_t message_start_index;
+  if (!this->find_mifare_ultralight_ndef_(this->mifare_ultralight_pages_, message_length, message_start_index)) {
+    ESP_LOGW(TAG, "Couldn't find NDEF message");
+    return make_unique<nfc::NfcTag>(nfc_uid, nfc::NFC_FORUM_TYPE_2);
+  }
+  ESP_LOGVV(TAG, "NDEF message length: %u, start: %u", message_length, message_start_index);
+
+  if (message_length == 0) {
+    return make_unique<nfc::NfcTag>(nfc_uid, nfc::NFC_FORUM_TYPE_2);
+  }
+
+  const uint8_t read_length = message_length + message_start_index > 12 ? message_length + message_start_index - 12 : 0;
+  if (read_length) {
+    if (!this->read_mifare_ultralight_bytes_(nfc::MIFARE_ULTRALIGHT_DATA_START_PAGE + 3, read_length,
+                                             this->mifare_ultralight_pages_)) {
+      ESP_LOGE(TAG, "Error reading tag data");
+      return make_unique<nfc::NfcTag>(nfc_uid, nfc::NFC_FORUM_TYPE_2);
+    }
+  }
+
+  this->mifare_ultralight_pages_.erase(this->mifare_ultralight_pages_.begin(),
+                                       this->mifare_ultralight_pages_.begin() + message_start_index +
+                                           nfc::MIFARE_ULTRALIGHT_PAGE_SIZE);
+
+  return make_unique<nfc::NfcTag>(nfc_uid, nfc::NFC_FORUM_TYPE_2, this->mifare_ultralight_pages_);
+}
+
+bool RC522::read_mifare_ultralight_bytes_(uint8_t start_page, uint16_t num_bytes, std::vector<uint8_t> &data) {
+  const uint8_t read_increment = nfc::MIFARE_ULTRALIGHT_READ_SIZE * nfc::MIFARE_ULTRALIGHT_PAGE_SIZE;
+
+  for (uint8_t i = 0; i * read_increment < num_bytes; i++) {
+    this->mifare_ultralight_response_.clear();
+    if (!this->mifare_read_(i * nfc::MIFARE_ULTRALIGHT_READ_SIZE + start_page, this->mifare_ultralight_response_)) {
+      return false;
+    }
+
+    uint16_t bytes_offset = (i + 1) * read_increment;
+    auto pages_in_end_itr = bytes_offset <= num_bytes ? this->mifare_ultralight_response_.end()
+                                                      : this->mifare_ultralight_response_.end() -
+                                                            (bytes_offset - num_bytes);
+
+    if ((pages_in_end_itr > this->mifare_ultralight_response_.begin()) &&
+        (pages_in_end_itr <= this->mifare_ultralight_response_.end())) {
+      data.insert(data.end(), this->mifare_ultralight_response_.begin(), pages_in_end_itr);
+    }
+  }
+
+  char data_buf[nfc::FORMAT_BYTES_BUFFER_SIZE];
+  ESP_LOGVV(TAG, "Data read: %s", nfc::format_bytes_to(data_buf, data));
+
+  return true;
+}
+
+bool RC522::is_mifare_ultralight_formatted_(const std::vector<uint8_t> &page_3_to_6) {
+  const uint8_t p4_offset = nfc::MIFARE_ULTRALIGHT_PAGE_SIZE;  // page 4 will begin 4 bytes into the vector
+
+  return (page_3_to_6.size() > p4_offset + 3) &&
+         ((page_3_to_6[p4_offset + 0] != 0xFF) || (page_3_to_6[p4_offset + 1] != 0xFF) ||
+          (page_3_to_6[p4_offset + 2] != 0xFF) || (page_3_to_6[p4_offset + 3] != 0xFF));
+}
+
+bool RC522::find_mifare_ultralight_ndef_(const std::vector<uint8_t> &page_3_to_6, uint8_t &message_length,
+                                         uint8_t &message_start_index) {
+  const uint8_t p4_offset = nfc::MIFARE_ULTRALIGHT_PAGE_SIZE;  // page 4 will begin 4 bytes into the vector
+
+  if (!(page_3_to_6.size() > p4_offset + 5)) {
+    return false;
+  }
+
+  if (page_3_to_6[p4_offset + 0] == 0x03) {
+    message_length = page_3_to_6[p4_offset + 1];
+    message_start_index = 2;
+    return true;
+  } else if (page_3_to_6[p4_offset + 5] == 0x03) {
+    message_length = page_3_to_6[p4_offset + 6];
+    message_start_index = 7;
+    return true;
+  }
+  return false;
+}
+
+bool RC522::mifare_read_(uint8_t block_addr, std::vector<uint8_t> &data) {
+  this->buffer_[0] = PICC_CMD_MF_READ;
+  this->buffer_[1] = block_addr;
+  if (!this->pcd_calculate_crc_blocking_(this->buffer_, 2)) {
+    return false;
+  }
+  this->buffer_[2] = this->buffer_[7];
+  this->buffer_[3] = this->buffer_[8];
+
+  auto status = this->pcd_transceive_data_blocking_(4);
+  if (status != STATUS_OK) {
+    return false;
+  }
+  if (this->back_length_ < nfc::MIFARE_CLASSIC_BLOCK_SIZE) {
+    return false;
+  }
+
+  data.assign(this->buffer_ + this->send_len_, this->buffer_ + this->send_len_ + nfc::MIFARE_CLASSIC_BLOCK_SIZE);
+
+  char data_buf[nfc::FORMAT_BYTES_BUFFER_SIZE];
+  ESP_LOGVV(TAG, " Block %d: %s", block_addr, nfc::format_bytes_to(data_buf, data));
+
+  return true;
+}
+
 bool RC522BinarySensor::process(std::vector<uint8_t> &data) {
   bool result = true;
   if (data.size() != this->uid_.size()) {
@@ -491,10 +817,6 @@ bool RC522BinarySensor::process(std::vector<uint8_t> &data) {
   this->publish_state(result);
   this->found_ = result;
   return result;
-}
-void RC522Trigger::process(std::vector<uint8_t> &data) {
-  char uid_buf[format_hex_pretty_size(RC522_MAX_UID_SIZE)];
-  this->trigger(format_hex_pretty_to(uid_buf, data.data(), data.size(), '-'));
 }
 
 }  // namespace rc522

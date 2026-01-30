@@ -4,14 +4,17 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/automation.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
+#include "esphome/components/nfc/automation.h"
+#include "esphome/components/nfc/nfc.h"
+#include "esphome/components/nfc/nfc_tag.h"
 
+#include <memory>
 #include <vector>
 
 namespace esphome {
 namespace rc522 {
 
 class RC522BinarySensor;
-class RC522Trigger;
 class RC522 : public PollingComponent {
  public:
   void setup() override;
@@ -23,8 +26,8 @@ class RC522 : public PollingComponent {
   void loop() override;
 
   void register_tag(RC522BinarySensor *tag) { this->binary_sensors_.push_back(tag); }
-  void register_ontag_trigger(RC522Trigger *trig) { this->triggers_ontag_.push_back(trig); }
-  void register_ontagremoved_trigger(RC522Trigger *trig) { this->triggers_ontagremoved_.push_back(trig); }
+  void register_ontag_trigger(nfc::NfcOnTagTrigger *trig) { this->triggers_ontag_.push_back(trig); }
+  void register_ontagremoved_trigger(nfc::NfcOnTagTrigger *trig) { this->triggers_ontagremoved_.push_back(trig); }
 
   void set_reset_pin(GPIOPin *reset) { this->reset_pin_ = reset; }
 
@@ -219,6 +222,12 @@ class RC522 : public PollingComponent {
 
   void pcd_transceive_data_(uint8_t send_len);
 
+  StatusCode pcd_transceive_data_blocking_(uint8_t send_len, uint8_t rx_align = 0);
+  bool pcd_calculate_crc_blocking_(uint8_t *data, uint8_t length);
+  StatusCode pcd_authenticate_(uint8_t command, uint8_t block_addr, const uint8_t *key,
+                               const std::vector<uint8_t> &uid);
+  void pcd_stop_crypto1_();
+
   void pcd_calculate_crc_(uint8_t *data,  ///< In: Pointer to the data to transfer to the FIFO for CRC calculation.
                           uint8_t length  ///< In: The number of uint8_ts to transfer.
   );
@@ -228,7 +237,21 @@ class RC522 : public PollingComponent {
   StatusCode await_transceive_();
   StatusCode await_crc_();
 
-  uint8_t buffer_[9];       ///< buffer for communication, the first bits [0..back_idx-1] are for tx ,
+  std::unique_ptr<nfc::NfcTag> read_tag_(const std::vector<uint8_t> &uid);
+  std::unique_ptr<nfc::NfcTag> read_mifare_classic_tag_(const std::vector<uint8_t> &uid);
+  bool read_mifare_classic_block_(uint8_t block_num, std::vector<uint8_t> &data);
+  bool auth_mifare_classic_block_(const std::vector<uint8_t> &uid, uint8_t block_num, uint8_t key_num,
+                                  const uint8_t *key);
+
+  std::unique_ptr<nfc::NfcTag> read_mifare_ultralight_tag_(const std::vector<uint8_t> &uid);
+  bool read_mifare_ultralight_bytes_(uint8_t start_page, uint16_t num_bytes, std::vector<uint8_t> &data);
+  bool is_mifare_ultralight_formatted_(const std::vector<uint8_t> &page_3_to_6);
+  bool find_mifare_ultralight_ndef_(const std::vector<uint8_t> &page_3_to_6, uint8_t &message_length,
+                                    uint8_t &message_start_index);
+
+  bool mifare_read_(uint8_t block_addr, std::vector<uint8_t> &data);
+
+  uint8_t buffer_[32];      ///< buffer for communication, the first bits [0..back_idx-1] are for tx ,
                             ///< [back_idx..back_idx+back_len] for rx
   uint8_t send_len_;        // index of first byte for RX
   uint8_t back_length_;     ///< In: Max number of uint8_ts to write to *backData. Out: The number of uint8_ts returned.
@@ -242,9 +265,13 @@ class RC522 : public PollingComponent {
   uint8_t reset_count_{0};
   uint32_t reset_timeout_{0};
   std::vector<RC522BinarySensor *> binary_sensors_;
-  std::vector<RC522Trigger *> triggers_ontag_;
-  std::vector<RC522Trigger *> triggers_ontagremoved_;
+  std::vector<nfc::NfcOnTagTrigger *> triggers_ontag_;
+  std::vector<nfc::NfcOnTagTrigger *> triggers_ontagremoved_;
   std::vector<uint8_t> current_uid_;
+  std::vector<uint8_t> mifare_buffer_;
+  std::vector<uint8_t> mifare_block_;
+  std::vector<uint8_t> mifare_ultralight_pages_;
+  std::vector<uint8_t> mifare_ultralight_response_;
 
   enum RC522Error {
     NONE = 0,
@@ -268,11 +295,6 @@ class RC522BinarySensor : public binary_sensor::BinarySensor {
  protected:
   std::vector<uint8_t> uid_;
   bool found_{false};
-};
-
-class RC522Trigger : public Trigger<std::string> {
- public:
-  void process(std::vector<uint8_t> &data);
 };
 
 }  // namespace rc522
